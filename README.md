@@ -37,6 +37,11 @@ claude_args = ["-p", "--permission-mode", "auto"]
 # Shell command run before every task (optional).
 before_task = "git pull --ff-only"
 
+# Shell command that checks every task once Claude is done (optional). If it
+# fails, Claude is asked to fix it in the same session.
+verify = "make test"
+verify_retries = 2
+
 # Text added before every task.
 prefix = """
 /goal
@@ -65,6 +70,17 @@ with `LOOPER_PLAN`, `LOOPER_TASK`, `LOOPER_TOTAL` and (unless `--no-log`)
 `LOOPER_LOG_DIR` set. Its output is shown and saved in the task's log. If it
 fails, looper warns and runs the task anyway; only Claude's result decides
 whether the task failed. `{{plan}}` isn't replaced in it; use `$LOOPER_PLAN`.
+`LOOPER_BASE` is set to the commit the project was at when the task started.
+
+`verify` is run the same way, with the same variables, after Claude finishes a
+task. It moves the slow, final check of a task (the full test suite, say) out
+of Claude's hands, so it runs once per task instead of whenever Claude decides
+to, and can tell from `LOOPER_BASE` what the task changed (and skip itself when
+nothing worth checking did). If it fails, looper resumes the task's Claude
+session (each task gets a `--session-id` for this) with the end of its output,
+asks for a fix, and runs it again, up to `verify_retries` times (default 2).
+The task fails if `verify` never passes. Each run of it, with its output, is
+saved in the task's log.
 
 `looper plan new` starts each plan with a copy of `.looper/config.toml`, which
 is created with the defaults the first time `.looper/` is made. Edit it to

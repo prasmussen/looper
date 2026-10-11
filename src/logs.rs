@@ -125,8 +125,22 @@ impl TaskLog {
         self.find(|e| e["type"] == "looper" && e["event"] == "start")
     }
 
+    /// The exit of the last claude call; a task whose `verify` failed has
+    /// one more for each fix claude was asked for.
     fn exit(&self) -> Option<&Value> {
-        self.find(|e| e["type"] == "looper" && e["event"] == "exit")
+        self.events
+            .iter()
+            .rev()
+            .find(|e| e["type"] == "looper" && e["event"] == "exit")
+    }
+
+    /// The last run of the plan's `verify`, which decides whether the task
+    /// passed.
+    fn last_verify(&self) -> Option<&Value> {
+        self.events
+            .iter()
+            .rev()
+            .find(|e| e["type"] == "looper" && e["event"] == "verify")
     }
 
     fn before_task(&self) -> Option<&Value> {
@@ -171,29 +185,52 @@ impl TaskLog {
         let result_ok = self
             .result()
             .map(|r| !r["is_error"].as_bool().unwrap_or(false));
+        let verify_ok = self.last_verify().map(|v| v["success"] == true);
         match (exit_ok, result_ok) {
+            _ if verify_ok == Some(false) => Status::Failed,
             (Some(false), _) | (_, Some(false)) => Status::Failed,
             (_, Some(true)) | (Some(true), None) => Status::Ok,
             (None, None) => Status::Incomplete,
         }
     }
 
+    /// The first `result` of each claude call in the task: one, or one more
+    /// for each fix a failing `verify` asked for. Calls end at looper's
+    /// `exit` events.
+    fn call_results(&self) -> Vec<&Value> {
+        let mut results = Vec::new();
+        let mut seen = false;
+        for event in &self.events {
+            if event["type"] == "result" && !seen {
+                results.push(event);
+                seen = true;
+            } else if event["type"] == "looper" && event["event"] == "exit" {
+                seen = false;
+            }
+        }
+        results
+    }
+
     fn cost(&self) -> f64 {
-        self.result()
-            .and_then(|r| r["total_cost_usd"].as_f64())
-            .unwrap_or_default()
+        self.call_results()
+            .iter()
+            .filter_map(|r| r["total_cost_usd"].as_f64())
+            .sum()
     }
 
     fn duration_ms(&self) -> f64 {
-        self.result()
-            .and_then(|r| r["duration_ms"].as_f64())
-            .unwrap_or_default()
+        self.call_results()
+            .iter()
+            .filter_map(|r| r["duration_ms"].as_f64())
+            .sum()
     }
 
     fn tokens(&self) -> Tokens {
-        self.result()
-            .map(|r| Tokens::from_usage(&r["usage"]))
-            .unwrap_or_default()
+        let mut tokens = Tokens::default();
+        for r in self.call_results() {
+            tokens += Tokens::from_usage(&r["usage"]);
+        }
+        tokens
     }
 }
 
@@ -682,8 +719,37 @@ impl Renderer {
             Some("assistant") => self.assistant(event),
             Some("user") => self.tool_results(event),
             Some("result") => self.result(event),
+            Some("looper") if event["event"] == "verify" => self.verify(event),
             _ => {}
         }
+    }
+
+    /// A run of the plan's `verify` after claude finished: its command, the
+    /// end of its output when it failed, and how it went.
+    fn verify(&mut self, event: &Value) {
+        let s = self.style;
+        let command = event["command"].as_str().unwrap_or_default();
+        let took = event["duration_ms"]
+            .as_f64()
+            .map(|ms| format!(" ({})", format_duration(ms)))
+            .unwrap_or_default();
+        self.blank_line();
+        self.line(&s.dim(&format!("$ {}{took}", first_line(command))));
+        if event["success"] == true {
+            self.line(&s.green("✓ verify passed"));
+        } else {
+            let output = event["output"].as_str().unwrap_or_default();
+            let lines: Vec<&str> = output.trim_end().lines().collect();
+            let shown = if self.full { lines.len() } else { 30 };
+            for line in &lines[lines.len().saturating_sub(shown)..] {
+                self.line(line);
+            }
+            let code = event["exit_code"]
+                .as_i64()
+                .map_or("unknown".into(), |c| c.to_string());
+            self.line(&s.red(&format!("✗ verify exited with code {code}")));
+        }
+        self.line("");
     }
 
     fn line(&mut self, text: &str) {
@@ -1214,6 +1280,35 @@ mod tests {
         let result = json!({"type": "result", "is_error": false});
         let exit = json!({"type": "looper", "event": "exit", "success": true});
         assert!(task_log(vec![start, before, result, exit]).status() == Status::Ok);
+    }
+
+    #[test]
+    fn the_last_verify_decides_the_task() {
+        let start = json!({"type": "looper", "event": "start", "task": 1});
+        let result = json!({"type": "result", "is_error": false});
+        let exit = json!({"type": "looper", "event": "exit", "success": true});
+        let failed = json!({"type": "looper", "event": "verify", "success": false});
+        let passed = json!({"type": "looper", "event": "verify", "success": true});
+        let fixed = vec![
+            start.clone(),
+            result.clone(),
+            exit.clone(),
+            failed.clone(),
+            result.clone(),
+            exit.clone(),
+            passed,
+        ];
+        assert!(task_log(fixed).status() == Status::Ok);
+        let unfixed = vec![
+            start,
+            result.clone(),
+            exit.clone(),
+            failed.clone(),
+            result,
+            exit,
+            failed,
+        ];
+        assert!(task_log(unfixed).status() == Status::Failed);
     }
 
     #[test]

@@ -49,8 +49,16 @@ claude_args = [
 
 # Shell command run with `sh -c` before every task, from the project folder,
 # with LOOPER_PLAN, LOOPER_TASK, LOOPER_TOTAL and LOOPER_LOG_DIR set. If it
-# fails, looper warns and runs the task anyway.
+# fails, looper warns and runs the task anyway. LOOPER_BASE is the commit the
+# project was at when the task started.
 # before_task = "git pull --ff-only"
+
+# Shell command run with `sh -c` after every task Claude finishes, with the
+# same variables as before_task. If it fails, looper resumes the same Claude
+# session with the end of its output and asks for a fix, then runs it again,
+# up to verify_retries times (default 2). The task fails if it never passes.
+# verify = "make test"
+# verify_retries = 2
 
 # Text added before every task. `/goal` makes Claude keep working until the
 # task and suffix are done; it must be the very first thing in the prompt.
@@ -274,6 +282,10 @@ struct Defaults {
     #[serde(default)]
     before_task: String,
     #[serde(default)]
+    verify: String,
+    #[serde(default = "default_verify_retries")]
+    verify_retries: u32,
+    #[serde(default)]
     prefix: String,
     #[serde(default)]
     suffix: String,
@@ -287,6 +299,10 @@ struct Config {
     #[serde(default)]
     before_task: String,
     #[serde(default)]
+    verify: String,
+    #[serde(default = "default_verify_retries")]
+    verify_retries: u32,
+    #[serde(default)]
     prefix: String,
     #[serde(default)]
     suffix: String,
@@ -294,6 +310,14 @@ struct Config {
     claude_args: Vec<String>,
     tasks: Vec<String>,
 }
+
+/// How many times Claude is asked to fix a failing `verify` by default.
+fn default_verify_retries() -> u32 {
+    2
+}
+
+/// How much of the end of a failing `verify`'s output Claude is sent.
+const VERIFY_TAIL_LINES: usize = 200;
 
 impl Config {
     fn load(path: &Path) -> Result<Self> {
@@ -309,6 +333,28 @@ impl Config {
             .iter()
             .map(|part| part.trim())
             .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n\n")
+            .replace(PLAN_VAR, plan)
+    }
+
+    /// The prompt that resumes a task's session after `verify` failed:
+    /// the prefix, then what failed and the end of its output.
+    fn fix_prompt(&self, output: &str, exit: ExitStatus, plan: &str) -> String {
+        let lines: Vec<&str> = output.trim_end().lines().collect();
+        let tail = lines[lines.len().saturating_sub(VERIFY_TAIL_LINES)..].join("\n");
+        let fix = format!(
+            "After you finished, looper ran the check for this task and it failed \
+             ({exit}):\n\n```sh\n{}\n```\n\nThe end of its output:\n\n```\n{tail}\n```\n\n\
+             Find and fix the cause, commit the fix, and finish the task as asked \
+             before. Looper runs the check again when you are done, so you don't \
+             need to run all of it yourself; run what covers the failure.",
+            self.verify.trim()
+        );
+        [self.prefix.trim(), &fix]
+            .iter()
+            .filter(|part| !part.is_empty())
+            .copied()
             .collect::<Vec<_>>()
             .join("\n\n")
             .replace(PLAN_VAR, plan)
@@ -448,21 +494,91 @@ struct TaskStats {
     cost: f64,
 }
 
-/// Run the plan's `before_task` command with `sh -c`, printing its output
-/// (stdout and stderr together, in order) above the status line. Returns how
-/// it exited and what it printed.
-fn run_before_task(mut cmd: Command, status: &StatusLine) -> Result<(ExitStatus, String)> {
+/// The environment a plan's shell commands (`before_task` and `verify`)
+/// run in: from the project folder, with the LOOPER_* variables set.
+struct ShellEnv<'a> {
+    looper: &'a Path,
+    plan: &'a str,
+    task: usize,
+    total: usize,
+    log_dir: Option<&'a Path>,
+    /// The commit the project was at when the task started.
+    base: Option<&'a str>,
+}
+
+impl ShellEnv<'_> {
+    /// Run `command`, one of the plan's (`what` names it), with `sh -c`,
+    /// printing its output (stdout and stderr together, in order) above the
+    /// status line. Returns how it exited and what it printed.
+    fn run(&self, what: &str, command: &str, status: &StatusLine) -> Result<(ExitStatus, String)> {
+        let mut cmd = Command::new("sh");
+        // Send stderr to stdout, so the two stay in order in the output.
+        cmd.arg("-c")
+            .arg(format!("exec 2>&1\n{command}"))
+            .env("LOOPER_PLAN", self.plan)
+            .env("LOOPER_TASK", self.task.to_string())
+            .env("LOOPER_TOTAL", self.total.to_string());
+        if let Some(log_dir) = self.log_dir {
+            // Absolute, since the command runs from the project folder.
+            cmd.env("LOOPER_LOG_DIR", std::path::absolute(log_dir)?);
+        }
+        if let Some(base) = self.base {
+            cmd.env("LOOPER_BASE", base);
+        }
+        if !project_dir(self.looper).as_os_str().is_empty() {
+            cmd.current_dir(project_dir(self.looper));
+        }
+        run_shell(cmd, what, status)
+    }
+}
+
+/// The commit the project in `dir` is at, if it's a git repository with one.
+fn git_head(dir: &Path) -> Option<String> {
+    let mut cmd = Command::new("git");
+    cmd.args(["rev-parse", "HEAD"]).stderr(Stdio::null());
+    if !dir.as_os_str().is_empty() {
+        cmd.current_dir(dir);
+    }
+    let out = cmd.output().ok()?;
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+/// A random version 4 UUID, for the `--session-id` of a task's claude
+/// session, so `verify` can resume it.
+fn new_session_id() -> Result<String> {
+    let mut b = [0u8; 16];
+    File::open("/dev/urandom")
+        .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut b))
+        .context("failed to read /dev/urandom for a session id")?;
+    b[6] = (b[6] & 0x0f) | 0x40;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    let hex: String = b.iter().map(|x| format!("{x:02x}")).collect();
+    Ok(format!(
+        "{}-{}-{}-{}-{}",
+        &hex[..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..]
+    ))
+}
+
+/// Run a plan's shell command, printing its output above the status line.
+/// Returns how it exited and what it printed.
+fn run_shell(mut cmd: Command, what: &str, status: &StatusLine) -> Result<(ExitStatus, String)> {
     let mut child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .spawn()
-        .context("failed to run the before_task command with sh")?;
+        .with_context(|| format!("failed to run the {what} command with sh"))?;
     let mut stdout = BufReader::new(child.stdout.take().expect("stdout is piped"));
     let mut output = String::new();
     let mut buf = Vec::new();
     while stdout
         .read_until(b'\n', &mut buf)
-        .context("failed to read before_task output")?
+        .with_context(|| format!("failed to read {what} output"))?
         > 0
     {
         let line = String::from_utf8_lossy(&buf);
@@ -657,6 +773,13 @@ fn run(looper: &Path, args: RunArgs) -> Result<()> {
                 config.before_task.trim()
             );
         }
+        if !config.verify.trim().is_empty() {
+            eprintln!(
+                "==> after each task: sh -c {:?}, with up to {} for claude",
+                config.verify.trim(),
+                plural(config.verify_retries as usize, "fix attempt")
+            );
+        }
         eprintln!("==> claude {} < prompt", config.claude_args.join(" "));
     }
 
@@ -764,27 +887,23 @@ fn run(looper: &Path, args: RunArgs) -> Result<()> {
             None => None,
         };
 
+        let base = git_head(project_dir(looper));
+        let shell = ShellEnv {
+            looper,
+            plan: &name,
+            task: n,
+            total,
+            log_dir: log_dir.as_deref(),
+            base: base.as_deref(),
+        };
+
         let before_task = config.before_task.trim();
         if !before_task.is_empty() {
             status.err(&format!(
                 "==> before task: {}",
                 truncate(first_line(before_task), 80)
             ));
-            let mut cmd = Command::new("sh");
-            // Send stderr to stdout, so the two stay in order in the output.
-            cmd.arg("-c")
-                .arg(format!("exec 2>&1\n{before_task}"))
-                .env("LOOPER_PLAN", &name)
-                .env("LOOPER_TASK", n.to_string())
-                .env("LOOPER_TOTAL", total.to_string());
-            if let Some(log_dir) = &log_dir {
-                // Absolute, since the command runs from the project folder.
-                cmd.env("LOOPER_LOG_DIR", std::path::absolute(log_dir)?);
-            }
-            if !project_dir(looper).as_os_str().is_empty() {
-                cmd.current_dir(project_dir(looper));
-            }
-            let (exit, output) = run_before_task(cmd, &status)?;
+            let (exit, output) = shell.run("before_task", before_task, &status)?;
             if let Some(log) = &mut log {
                 let event = json!({
                     "type": "looper",
@@ -803,34 +922,96 @@ fn run(looper: &Path, args: RunArgs) -> Result<()> {
             }
         }
 
-        let mut cmd = Command::new("claude");
-        cmd.args(&config.claude_args);
-        // Run from the project folder, so paths like .looper/tasks/ in the
-        // prompt point at the right place.
-        if !project_dir(looper).as_os_str().is_empty() {
-            cmd.current_dir(project_dir(looper));
-        }
-        let (exit, stats) = match &mut log {
-            Some(log) => run_logged(cmd, &prompt, log, &mut models, &status)?,
-            None => (run_plain(cmd, &prompt, &status)?, None),
+        // A session of our own choosing, so a failing `verify` can resume it.
+        let verify = config.verify.trim();
+        let session = if verify.is_empty() {
+            None
+        } else {
+            Some(new_session_id()?)
+        };
+        let mut prompt = prompt;
+        let mut attempt = 0;
+        let failed = loop {
+            let mut cmd = Command::new("claude");
+            cmd.args(&config.claude_args);
+            match (&session, attempt) {
+                (Some(id), 0) => cmd.args(["--session-id", id]),
+                (Some(id), _) => cmd.args(["--resume", id]),
+                (None, _) => &mut cmd,
+            };
+            // Run from the project folder, so paths like .looper/tasks/ in the
+            // prompt point at the right place.
+            if !project_dir(looper).as_os_str().is_empty() {
+                cmd.current_dir(project_dir(looper));
+            }
+            let (exit, stats) = match &mut log {
+                Some(log) => run_logged(cmd, &prompt, log, &mut models, &status)?,
+                None => (run_plain(cmd, &prompt, &status)?, None),
+            };
+            if let Some(stats) = &stats {
+                totals.tokens += stats.tokens;
+                totals.cost += stats.cost;
+            }
+            if !exit.success() {
+                status.err(&format!(
+                    "==> claude failed on task {n} after {} ({exit})",
+                    format_elapsed(task_started)
+                ));
+                break true;
+            }
+            if verify.is_empty() {
+                // With logging, the transcript already ends with claude's own
+                // summary line; without it, say how long the task took.
+                if stats.is_none() {
+                    status.err(&format!(
+                        "==> task {n} done in {}",
+                        format_elapsed(task_started)
+                    ));
+                }
+                break false;
+            }
+
+            status.err(&format!("==> verify: {}", truncate(first_line(verify), 80)));
+            let verify_started = Instant::now();
+            let (exit, output) = shell.run("verify", verify, &status)?;
+            if let Some(log) = &mut log {
+                let event = json!({
+                    "type": "looper",
+                    "event": "verify",
+                    "command": verify,
+                    "output": output,
+                    "success": exit.success(),
+                    "exit_code": exit.code(),
+                    "attempt": attempt,
+                    "duration_ms": verify_started.elapsed().as_millis() as u64,
+                });
+                writeln!(log, "{event}")?;
+            }
+            if exit.success() {
+                status.err(&format!(
+                    "==> task {n} verified in {}; done in {}",
+                    format_elapsed(verify_started),
+                    format_elapsed(task_started)
+                ));
+                break false;
+            }
+            if attempt >= config.verify_retries {
+                status.err(&format!(
+                    "==> verify still fails on task {n} after {} ({exit})",
+                    plural(attempt as usize, "fix attempt")
+                ));
+                break true;
+            }
+            attempt += 1;
+            status.err(&format!(
+                "==> verify failed on task {n} ({exit}); asking claude to fix it ({attempt} of {})",
+                config.verify_retries
+            ));
+            prompt = config.fix_prompt(&output, exit, &name);
         };
         ran += 1;
-        let elapsed = format_elapsed(task_started);
-        if let Some(stats) = &stats {
-            totals.tokens += stats.tokens;
-            totals.cost += stats.cost;
-        }
 
-        if exit.success() {
-            // With logging, the transcript already ends with claude's own
-            // summary line; without it, say how long the task took.
-            if stats.is_none() {
-                status.err(&format!("==> task {n} done in {elapsed}"));
-            }
-        } else {
-            status.err(&format!(
-                "==> claude failed on task {n} after {elapsed} ({exit})"
-            ));
+        if failed {
             failures.push((n, task.to_string()));
             if args.stop_on_failure {
                 status.err(&format!("==> stopping after failure on task {n}"));
@@ -985,6 +1166,8 @@ mod tests {
             before_task: String::new(),
             prefix: "/goal".into(),
             suffix: "Write follow-ups to .looper/tasks/{{plan}}/.".into(),
+            verify: String::new(),
+            verify_retries: 2,
             claude_args: Vec::new(),
             tasks: Vec::new(),
         };
