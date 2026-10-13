@@ -42,7 +42,7 @@ before_task = "git pull --ff-only"
 verify = "make test"
 verify_retries = 2
 
-# Text added before every task.
+# Text added before every task, but not before a fix after a failing verify.
 prefix = """
 /goal
 """
@@ -79,6 +79,8 @@ to, and can tell from `LOOPER_BASE` what the task changed (and skip itself when
 nothing worth checking did). If it fails, looper resumes the task's Claude
 session (each task gets a `--session-id` for this) with the end of its output,
 asks for a fix, and runs it again, up to `verify_retries` times (default 2).
+The fix goes without the prefix, so a `/goal` prefix never makes the output
+the goal's condition, which Claude limits to 4000 characters.
 The task fails if `verify` never passes. Each run of it, with its output, is
 saved in the task's log.
 

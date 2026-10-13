@@ -55,13 +55,15 @@ claude_args = [
 
 # Shell command run with `sh -c` after every task Claude finishes, with the
 # same variables as before_task. If it fails, looper resumes the same Claude
-# session with the end of its output and asks for a fix, then runs it again,
-# up to verify_retries times (default 2). The task fails if it never passes.
+# session with the end of its output and asks for a fix, without the prefix,
+# then runs it again, up to verify_retries times (default 2). The task fails
+# if it never passes.
 # verify = "make test"
 # verify_retries = 2
 
-# Text added before every task. `/goal` makes Claude keep working until the
-# task and suffix are done; it must be the very first thing in the prompt.
+# Text added before every task, but not before a fix after a failing verify.
+# `/goal` makes Claude keep working until the task and suffix are done; it
+# must be the very first thing in the prompt.
 prefix = """
 /goal
 """
@@ -339,25 +341,20 @@ impl Config {
     }
 
     /// The prompt that resumes a task's session after `verify` failed:
-    /// the prefix, then what failed and the end of its output.
-    fn fix_prompt(&self, output: &str, exit: ExitStatus, plan: &str) -> String {
+    /// what failed and the end of its output. It goes without the prefix:
+    /// a `/goal` prefix would make the whole output the goal's condition,
+    /// which Claude refuses past 4000 characters.
+    fn fix_prompt(&self, output: &str, exit: ExitStatus) -> String {
         let lines: Vec<&str> = output.trim_end().lines().collect();
         let tail = lines[lines.len().saturating_sub(VERIFY_TAIL_LINES)..].join("\n");
-        let fix = format!(
+        format!(
             "After you finished, looper ran the check for this task and it failed \
              ({exit}):\n\n```sh\n{}\n```\n\nThe end of its output:\n\n```\n{tail}\n```\n\n\
              Find and fix the cause, commit the fix, and finish the task as asked \
              before. Looper runs the check again when you are done, so you don't \
              need to run all of it yourself; run what covers the failure.",
             self.verify.trim()
-        );
-        [self.prefix.trim(), &fix]
-            .iter()
-            .filter(|part| !part.is_empty())
-            .copied()
-            .collect::<Vec<_>>()
-            .join("\n\n")
-            .replace(PLAN_VAR, plan)
+        )
     }
 }
 
@@ -1007,7 +1004,7 @@ fn run(looper: &Path, args: RunArgs) -> Result<()> {
                 "==> verify failed on task {n} ({exit}); asking claude to fix it ({attempt} of {})",
                 config.verify_retries
             ));
-            prompt = config.fix_prompt(&output, exit, &name);
+            prompt = config.fix_prompt(&output, exit);
         };
         ran += 1;
 
@@ -1175,5 +1172,25 @@ mod tests {
             config.prompt("  Do {{plan}} things.\n", "refactor"),
             "/goal\n\nDo refactor things.\n\nWrite follow-ups to .looper/tasks/refactor/."
         );
+    }
+
+    #[test]
+    fn fix_prompt_goes_without_the_prefix() {
+        use std::os::unix::process::ExitStatusExt;
+        use std::process::ExitStatus;
+        let config = Config {
+            before_task: String::new(),
+            prefix: "/goal".into(),
+            suffix: String::new(),
+            verify: "make test".into(),
+            verify_retries: 2,
+            claude_args: Vec::new(),
+            tasks: Vec::new(),
+        };
+        let output = "x".repeat(5000) + "\ntest a_test ... FAILED\n";
+        let prompt = config.fix_prompt(&output, ExitStatus::from_raw(1 << 8));
+        assert!(prompt.starts_with("After you finished"), "{prompt}");
+        assert!(prompt.contains("make test"));
+        assert!(prompt.contains("test a_test ... FAILED"));
     }
 }
