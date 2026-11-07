@@ -4,6 +4,7 @@ use std::io::{BufRead, BufReader, ErrorKind, Write};
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
+use std::thread::JoinHandle;
 use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
@@ -332,13 +333,18 @@ struct Config {
 /// process in the scope. `OOMPolicy=continue` keeps systemd from then stopping
 /// the rest of it, so Claude sees a command fail instead of being killed along
 /// with it. No swap, or the limit would only start to bite after a slow crawl.
-fn limited_command(program: &str, memory_max: Option<&str>) -> Command {
+///
+/// `scope` names the scope, so it can be found again later.
+fn limited_command(program: &str, memory_max: Option<&str>, scope: Option<&str>) -> Command {
     let Some(max) = memory_max else {
         return Command::new(program);
     };
     let mut cmd = Command::new("systemd-run");
-    cmd.args(["--user", "--scope", "--quiet"])
-        .args(["-p", &format!("MemoryMax={max}")])
+    cmd.args(["--user", "--scope", "--quiet"]);
+    if let Some(scope) = scope {
+        cmd.arg(format!("--unit={scope}"));
+    }
+    cmd.args(["-p", &format!("MemoryMax={max}")])
         .args(["-p", "MemorySwapMax=0", "-p", "OOMPolicy=continue"])
         .args(["--", program]);
     cmd
@@ -351,7 +357,7 @@ fn usable_memory_max(max: &str, status: &StatusLine) -> Option<String> {
     if max.is_empty() {
         return None;
     }
-    let reason = match limited_command("true", Some(max))
+    let reason = match limited_command("true", Some(max), None)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .output()
@@ -562,16 +568,47 @@ fn spawn_claude(mut cmd: Command, prompt: &str) -> Result<Child> {
     Ok(child)
 }
 
+/// Wait for claude in the background. If it's killed, so is what's left in its
+/// scope: it would otherwise keep using memory next to the resumed session, and
+/// anything holding on to claude's output would keep us waiting for the end of
+/// it. Without a scope, there's no telling what's left.
+fn wait_for_claude(
+    mut child: Child,
+    scope: Option<String>,
+) -> JoinHandle<std::io::Result<ExitStatus>> {
+    std::thread::spawn(move || {
+        let exit = child.wait()?;
+        if was_killed(exit)
+            && let Some(scope) = scope
+        {
+            // Fails if the scope is already gone, which is fine.
+            let _ = Command::new("systemctl")
+                .args(["--user", "kill", "--signal=SIGKILL", &scope])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+        Ok(exit)
+    })
+}
+
 /// Run claude without a log, printing its output above the status line.
-fn run_plain(mut cmd: Command, prompt: &str, status: &StatusLine) -> Result<ExitStatus> {
+fn run_plain(
+    mut cmd: Command,
+    prompt: &str,
+    scope: Option<String>,
+    status: &StatusLine,
+) -> Result<ExitStatus> {
     cmd.stdout(Stdio::piped());
     let mut child = spawn_claude(cmd, prompt)?;
     let stdout = child.stdout.take().expect("stdout is piped");
+    let exit = wait_for_claude(child, scope);
     for line in BufReader::new(stdout).lines() {
         let line = line.context("failed to read claude output")?;
         status.out(&format!("{line}\n"));
     }
-    Ok(child.wait()?)
+    Ok(exit.join().expect("waiting for claude doesn't panic")?)
 }
 
 /// Tokens and cost of one task, from claude's final `result` event.
@@ -599,7 +636,7 @@ impl ShellEnv<'_> {
     /// printing its output (stdout and stderr together, in order) above the
     /// status line. Returns how it exited and what it printed.
     fn run(&self, what: &str, command: &str, status: &StatusLine) -> Result<(ExitStatus, String)> {
-        let mut cmd = limited_command("sh", self.memory_max);
+        let mut cmd = limited_command("sh", self.memory_max, None);
         // Send stderr to stdout, so the two stay in order in the output.
         cmd.arg("-c")
             .arg(format!("exec 2>&1\n{command}"))
@@ -690,6 +727,7 @@ fn run_shell(mut cmd: Command, what: &str, status: &StatusLine) -> Result<(ExitS
 fn run_logged(
     mut cmd: Command,
     prompt: &str,
+    scope: Option<String>,
     log: &mut File,
     models: &mut Vec<String>,
     status: &StatusLine,
@@ -699,6 +737,7 @@ fn run_logged(
     let mut child = spawn_claude(cmd, prompt)?;
 
     let stdout = child.stdout.take().expect("stdout is piped");
+    let exit = wait_for_claude(child, scope);
     let mut renderer = logs::LiveRenderer::new();
     let mut stats = None;
     // Claude repeats a reply's usage on every content block of it, so count
@@ -739,7 +778,7 @@ fn run_logged(
         }
     }
 
-    let exit = child.wait()?;
+    let exit = exit.join().expect("waiting for claude doesn't panic")?;
     if let Some(title) = status.generated_title() {
         writeln!(
             log,
@@ -1033,8 +1072,15 @@ fn run(looper: &Path, args: RunArgs) -> Result<()> {
         let mut prompt = prompt;
         let mut attempt = 0;
         let mut kills = 0;
+        let mut calls = 0;
         let failed = loop {
-            let mut cmd = limited_command("claude", memory_max.as_deref());
+            // Numbered, since background processes can keep the scope of an
+            // earlier call of this task around.
+            calls += 1;
+            let scope = memory_max
+                .as_ref()
+                .map(|_| format!("looper-{session}-{calls}.scope"));
+            let mut cmd = limited_command("claude", memory_max.as_deref(), scope.as_deref());
             cmd.args(&config.claude_args);
             cmd.args([
                 if resume { "--resume" } else { "--session-id" },
@@ -1047,8 +1093,8 @@ fn run(looper: &Path, args: RunArgs) -> Result<()> {
                 cmd.current_dir(project_dir(looper));
             }
             let (exit, stats) = match &mut log {
-                Some(log) => run_logged(cmd, &prompt, log, &mut models, &status)?,
-                None => (run_plain(cmd, &prompt, &status)?, None),
+                Some(log) => run_logged(cmd, &prompt, scope, log, &mut models, &status)?,
+                None => (run_plain(cmd, &prompt, scope, &status)?, None),
             };
             if let Some(stats) = &stats {
                 totals.tokens += stats.tokens;
@@ -1280,14 +1326,15 @@ mod tests {
 
     #[test]
     fn command_only_uses_a_scope_with_a_memory_limit() {
-        let cmd = limited_command("claude", None);
+        let cmd = limited_command("claude", None, Some("ignored.scope"));
         assert_eq!(cmd.get_program(), "claude");
         assert_eq!(cmd.get_args().count(), 0);
 
-        let mut cmd = limited_command("claude", Some("24G"));
+        let mut cmd = limited_command("claude", Some("24G"), Some("a.scope"));
         cmd.arg("-p");
         assert_eq!(cmd.get_program(), "systemd-run");
         let args: Vec<_> = cmd.get_args().map(|a| a.to_str().unwrap()).collect();
+        assert!(args.contains(&"--unit=a.scope"), "{args:?}");
         assert!(args.contains(&"MemoryMax=24G"), "{args:?}");
         assert!(args.contains(&"OOMPolicy=continue"), "{args:?}");
         assert!(args.ends_with(&["--", "claude", "-p"]), "{args:?}");

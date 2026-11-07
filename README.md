@@ -103,8 +103,9 @@ If Claude itself is killed with SIGKILL, with or without `memory_max`, looper
 resumes its session, telling it that it most likely ran out of memory and to
 check the state of the project, up to two times per task. After that the task
 fails. SIGKILL doesn't prove it was out of memory: a `kill -9` is treated the
-same way. Tokens and cost of a killed call aren't counted, since Claude never
-reports them.
+same way. With `memory_max`, whatever is left in Claude's scope is killed first,
+so its background processes don't run on next to the resumed session. Tokens and
+cost of a killed call aren't counted, since Claude never reports them.
 
 `looper plan new` starts each plan with a copy of `.looper/config.toml`, which
 is created with the defaults the first time `.looper/` is made. Edit it to
