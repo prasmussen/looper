@@ -112,6 +112,13 @@ pub fn show(plan: &Path, pager: bool) -> Result<()> {
         s.cyan("│"),
         config.claude_args.join(" ")
     ));
+    if !config.memory_max.trim().is_empty() {
+        line(&format!(
+            "{}  memory_max {}",
+            s.cyan("│"),
+            config.memory_max.trim()
+        ));
+    }
     line(&format!(
         "{} {}",
         s.cyan("╰─"),

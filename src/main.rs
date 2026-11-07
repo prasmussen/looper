@@ -61,6 +61,12 @@ claude_args = [
 # verify = "make test"
 # verify_retries = 2
 
+# Most memory Claude and the commands above may use, like "24G" (Linux with
+# systemd only). Past it, the kernel kills their largest process rather than
+# something else on the machine. Where it can't be applied, such as on macOS,
+# looper warns and runs without a limit.
+# memory_max = "24G"
+
 # Text added before every task, but not before a fix after a failing verify.
 # `/goal` makes Claude keep working until the task and suffix are done; it
 # must be the very first thing in the prompt.
@@ -288,6 +294,8 @@ struct Defaults {
     #[serde(default = "default_verify_retries")]
     verify_retries: u32,
     #[serde(default)]
+    memory_max: String,
+    #[serde(default)]
     prefix: String,
     #[serde(default)]
     suffix: String,
@@ -305,12 +313,53 @@ struct Config {
     #[serde(default = "default_verify_retries")]
     verify_retries: u32,
     #[serde(default)]
+    memory_max: String,
+    #[serde(default)]
     prefix: String,
     #[serde(default)]
     suffix: String,
     #[serde(default)]
     claude_args: Vec<String>,
     tasks: Vec<String>,
+}
+
+/// A command that runs `program`, in a systemd scope of its own limited to
+/// `memory_max` if there is one. Past the limit the kernel kills the largest
+/// process in the scope. `OOMPolicy=continue` keeps systemd from then stopping
+/// the rest of it, so Claude sees a command fail instead of being killed along
+/// with it. No swap, or the limit would only start to bite after a slow crawl.
+fn limited_command(program: &str, memory_max: Option<&str>) -> Command {
+    let Some(max) = memory_max else {
+        return Command::new(program);
+    };
+    let mut cmd = Command::new("systemd-run");
+    cmd.args(["--user", "--scope", "--quiet"])
+        .args(["-p", &format!("MemoryMax={max}")])
+        .args(["-p", "MemorySwapMax=0", "-p", "OOMPolicy=continue"])
+        .args(["--", program]);
+    cmd
+}
+
+/// `max` if a scope can be limited to it here, tried with a command that does
+/// nothing. Otherwise warns, so a plan with a limit also runs on systems
+/// without systemd, like macOS, and returns `None`.
+fn usable_memory_max(max: &str, status: &StatusLine) -> Option<String> {
+    if max.is_empty() {
+        return None;
+    }
+    let reason = match limited_command("true", Some(max))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .output()
+    {
+        Ok(out) if out.status.success() => return Some(max.to_string()),
+        Ok(out) => first_line(&String::from_utf8_lossy(&out.stderr)).to_string(),
+        Err(e) => format!("can't run systemd-run: {e}"),
+    };
+    status.err(&format!(
+        "==> running without the memory_max of {max}: {reason}"
+    ));
+    None
 }
 
 /// How many times Claude is asked to fix a failing `verify` by default.
@@ -501,6 +550,7 @@ struct ShellEnv<'a> {
     log_dir: Option<&'a Path>,
     /// The commit the project was at when the task started.
     base: Option<&'a str>,
+    memory_max: Option<&'a str>,
 }
 
 impl ShellEnv<'_> {
@@ -508,7 +558,7 @@ impl ShellEnv<'_> {
     /// printing its output (stdout and stderr together, in order) above the
     /// status line. Returns how it exited and what it printed.
     fn run(&self, what: &str, command: &str, status: &StatusLine) -> Result<(ExitStatus, String)> {
-        let mut cmd = Command::new("sh");
+        let mut cmd = limited_command("sh", self.memory_max);
         // Send stderr to stdout, so the two stay in order in the output.
         cmd.arg("-c")
             .arg(format!("exec 2>&1\n{command}"))
@@ -777,6 +827,12 @@ fn run(looper: &Path, args: RunArgs) -> Result<()> {
                 plural(config.verify_retries as usize, "fix attempt")
             );
         }
+        if !config.memory_max.trim().is_empty() {
+            eprintln!(
+                "==> memory limit, if systemd-run can apply it: {}",
+                config.memory_max.trim()
+            );
+        }
         eprintln!("==> claude {} < prompt", config.claude_args.join(" "));
     }
 
@@ -816,6 +872,10 @@ fn run(looper: &Path, args: RunArgs) -> Result<()> {
     let mut placeholder = false;
     let mut stopped = false;
     let mut total;
+    // The plan's memory_max as last checked, and what came of that, so a limit
+    // that can't be applied is warned about once rather than for every task.
+    let mut checked_memory_max = String::new();
+    let mut memory_max = None;
 
     loop {
         // Re-read the plan before every task after the first, so it can be
@@ -884,6 +944,11 @@ fn run(looper: &Path, args: RunArgs) -> Result<()> {
             None => None,
         };
 
+        if config.memory_max.trim() != checked_memory_max {
+            checked_memory_max = config.memory_max.trim().to_string();
+            memory_max = usable_memory_max(&checked_memory_max, &status);
+        }
+
         let base = git_head(project_dir(looper));
         let shell = ShellEnv {
             looper,
@@ -892,6 +957,7 @@ fn run(looper: &Path, args: RunArgs) -> Result<()> {
             total,
             log_dir: log_dir.as_deref(),
             base: base.as_deref(),
+            memory_max: memory_max.as_deref(),
         };
 
         let before_task = config.before_task.trim();
@@ -929,7 +995,7 @@ fn run(looper: &Path, args: RunArgs) -> Result<()> {
         let mut prompt = prompt;
         let mut attempt = 0;
         let failed = loop {
-            let mut cmd = Command::new("claude");
+            let mut cmd = limited_command("claude", memory_max.as_deref());
             cmd.args(&config.claude_args);
             match (&session, attempt) {
                 (Some(id), 0) => cmd.args(["--session-id", id]),
@@ -1131,7 +1197,7 @@ fn main() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Config, remaining};
+    use super::{Config, limited_command, remaining};
 
     fn strings(tasks: &[&str]) -> Vec<String> {
         tasks.iter().map(|t| t.to_string()).collect()
@@ -1158,6 +1224,21 @@ mod tests {
     }
 
     #[test]
+    fn command_only_uses_a_scope_with_a_memory_limit() {
+        let cmd = limited_command("claude", None);
+        assert_eq!(cmd.get_program(), "claude");
+        assert_eq!(cmd.get_args().count(), 0);
+
+        let mut cmd = limited_command("claude", Some("24G"));
+        cmd.arg("-p");
+        assert_eq!(cmd.get_program(), "systemd-run");
+        let args: Vec<_> = cmd.get_args().map(|a| a.to_str().unwrap()).collect();
+        assert!(args.contains(&"MemoryMax=24G"), "{args:?}");
+        assert!(args.contains(&"OOMPolicy=continue"), "{args:?}");
+        assert!(args.ends_with(&["--", "claude", "-p"]), "{args:?}");
+    }
+
+    #[test]
     fn prompt_replaces_plan() {
         let config = Config {
             before_task: String::new(),
@@ -1165,6 +1246,7 @@ mod tests {
             suffix: "Write follow-ups to .looper/tasks/{{plan}}/.".into(),
             verify: String::new(),
             verify_retries: 2,
+            memory_max: String::new(),
             claude_args: Vec::new(),
             tasks: Vec::new(),
         };
@@ -1184,6 +1266,7 @@ mod tests {
             suffix: String::new(),
             verify: "make test".into(),
             verify_retries: 2,
+            memory_max: String::new(),
             claude_args: Vec::new(),
             tasks: Vec::new(),
         };

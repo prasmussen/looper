@@ -42,6 +42,10 @@ before_task = "git pull --ff-only"
 verify = "make test"
 verify_retries = 2
 
+# Most memory Claude and the commands above may use (optional, Linux with
+# systemd only).
+memory_max = "24G"
+
 # Text added before every task, but not before a fix after a failing verify.
 prefix = """
 /goal
@@ -84,10 +88,21 @@ the goal's condition, which Claude limits to 4000 characters.
 The task fails if `verify` never passes. Each run of it, with its output, is
 saved in the task's log.
 
+`memory_max` keeps a task that runs out of memory from taking anything else
+down with it, including the terminal or tmux pane looper runs in. Claude,
+`before_task` and `verify` each run in a systemd scope of their own, through
+`systemd-run --user --scope`, limited to that much memory and no swap. Past the
+limit, the kernel kills the largest process in the scope, and the rest keep
+running: Claude normally just sees a command fail, and can react to it. If
+Claude itself is killed, the task fails like any other. The value is what
+systemd's `MemoryMax=` takes, like `24G` or `80%`. It's off by default. Where it
+can't be applied, for example on macOS or with an invalid value, looper warns
+and runs without a limit.
+
 `looper plan new` starts each plan with a copy of `.looper/config.toml`, which
 is created with the defaults the first time `.looper/` is made. Edit it to
-change the `claude_args`, `before_task`, `prefix` and `suffix` of future
-plans; existing plans keep their own copy. The defaults include a suffix that
+change the `claude_args`, `before_task`, `memory_max`, `prefix` and `suffix` of
+future plans; existing plans keep their own copy. The defaults include a suffix that
 asks Claude to work without asking questions, commit as it goes, run the
 tests, and write any follow-ups it didn't finish as markdown files in
 `.looper/tasks/{{plan}}/`.
