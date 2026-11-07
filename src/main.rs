@@ -568,17 +568,19 @@ fn spawn_claude(mut cmd: Command, prompt: &str) -> Result<Child> {
     Ok(child)
 }
 
-/// Wait for claude in the background. If it's killed, so is what's left in its
-/// scope: it would otherwise keep using memory next to the resumed session, and
-/// anything holding on to claude's output would keep us waiting for the end of
-/// it. Without a scope, there's no telling what's left.
-fn wait_for_claude(
+/// Wait for a command in the background. If `clean_up_if` holds for how it
+/// exited, what's left in its scope is killed: it would otherwise keep using
+/// memory next to whatever runs next, and anything holding on to the command's
+/// output would keep us waiting for the end of it. Without a scope, there's no
+/// telling what's left.
+fn wait_and_clean_up(
     mut child: Child,
     scope: Option<String>,
+    clean_up_if: fn(ExitStatus) -> bool,
 ) -> JoinHandle<std::io::Result<ExitStatus>> {
     std::thread::spawn(move || {
         let exit = child.wait()?;
-        if was_killed(exit)
+        if clean_up_if(exit)
             && let Some(scope) = scope
         {
             // Fails if the scope is already gone, which is fine.
@@ -603,12 +605,12 @@ fn run_plain(
     cmd.stdout(Stdio::piped());
     let mut child = spawn_claude(cmd, prompt)?;
     let stdout = child.stdout.take().expect("stdout is piped");
-    let exit = wait_for_claude(child, scope);
+    let exit = wait_and_clean_up(child, scope, was_killed);
     for line in BufReader::new(stdout).lines() {
         let line = line.context("failed to read claude output")?;
         status.out(&format!("{line}\n"));
     }
-    Ok(exit.join().expect("waiting for claude doesn't panic")?)
+    Ok(exit.join().expect("waiting for a command doesn't panic")?)
 }
 
 /// Tokens and cost of one task, from claude's final `result` event.
@@ -634,9 +636,20 @@ struct ShellEnv<'a> {
 impl ShellEnv<'_> {
     /// Run `command`, one of the plan's (`what` names it), with `sh -c`,
     /// printing its output (stdout and stderr together, in order) above the
-    /// status line. Returns how it exited and what it printed.
-    fn run(&self, what: &str, command: &str, status: &StatusLine) -> Result<(ExitStatus, String)> {
-        let mut cmd = limited_command("sh", self.memory_max, None);
+    /// status line. With `clean_up` and a memory limit, what it leaves behind
+    /// is killed if it fails. Returns how it exited and what it printed.
+    fn run(
+        &self,
+        what: &str,
+        command: &str,
+        clean_up: bool,
+        status: &StatusLine,
+    ) -> Result<(ExitStatus, String)> {
+        let scope = match self.memory_max {
+            Some(_) if clean_up => Some(new_scope()?),
+            _ => None,
+        };
+        let mut cmd = limited_command("sh", self.memory_max, scope.as_deref());
         // Send stderr to stdout, so the two stay in order in the output.
         cmd.arg("-c")
             .arg(format!("exec 2>&1\n{command}"))
@@ -653,7 +666,7 @@ impl ShellEnv<'_> {
         if !project_dir(self.looper).as_os_str().is_empty() {
             cmd.current_dir(project_dir(self.looper));
         }
-        run_shell(cmd, what, status)
+        run_shell(cmd, what, scope, status)
     }
 }
 
@@ -690,15 +703,27 @@ fn new_session_id() -> Result<String> {
     ))
 }
 
+/// A name for a scope that won't clash with one still around from an earlier
+/// command.
+fn new_scope() -> Result<String> {
+    Ok(format!("looper-{}.scope", new_session_id()?))
+}
+
 /// Run a plan's shell command, printing its output above the status line.
 /// Returns how it exited and what it printed.
-fn run_shell(mut cmd: Command, what: &str, status: &StatusLine) -> Result<(ExitStatus, String)> {
+fn run_shell(
+    mut cmd: Command,
+    what: &str,
+    scope: Option<String>,
+    status: &StatusLine,
+) -> Result<(ExitStatus, String)> {
     let mut child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .spawn()
         .with_context(|| format!("failed to run the {what} command with sh"))?;
     let mut stdout = BufReader::new(child.stdout.take().expect("stdout is piped"));
+    let exit = wait_and_clean_up(child, scope, |exit| !exit.success());
     let mut output = String::new();
     let mut buf = Vec::new();
     while stdout
@@ -713,7 +738,8 @@ fn run_shell(mut cmd: Command, what: &str, status: &StatusLine) -> Result<(ExitS
         output.push('\n');
         buf.clear();
     }
-    Ok((child.wait()?, output))
+    let exit = exit.join().expect("waiting for a command doesn't panic")?;
+    Ok((exit, output))
 }
 
 /// Run claude with stream-json output, writing every event to `log` and
@@ -737,7 +763,7 @@ fn run_logged(
     let mut child = spawn_claude(cmd, prompt)?;
 
     let stdout = child.stdout.take().expect("stdout is piped");
-    let exit = wait_for_claude(child, scope);
+    let exit = wait_and_clean_up(child, scope, was_killed);
     let mut renderer = logs::LiveRenderer::new();
     let mut stats = None;
     // Claude repeats a reply's usage on every content block of it, so count
@@ -778,7 +804,7 @@ fn run_logged(
         }
     }
 
-    let exit = exit.join().expect("waiting for claude doesn't panic")?;
+    let exit = exit.join().expect("waiting for a command doesn't panic")?;
     if let Some(title) = status.generated_title() {
         writeln!(
             log,
@@ -1046,7 +1072,7 @@ fn run(looper: &Path, args: RunArgs) -> Result<()> {
                 "==> before task: {}",
                 truncate(first_line(before_task), 80)
             ));
-            let (exit, output) = shell.run("before_task", before_task, &status)?;
+            let (exit, output) = shell.run("before_task", before_task, false, &status)?;
             if let Some(log) = &mut log {
                 let event = json!({
                     "type": "looper",
@@ -1072,14 +1098,8 @@ fn run(looper: &Path, args: RunArgs) -> Result<()> {
         let mut prompt = prompt;
         let mut attempt = 0;
         let mut kills = 0;
-        let mut calls = 0;
         let failed = loop {
-            // Numbered, since background processes can keep the scope of an
-            // earlier call of this task around.
-            calls += 1;
-            let scope = memory_max
-                .as_ref()
-                .map(|_| format!("looper-{session}-{calls}.scope"));
+            let scope = memory_max.as_ref().map(|_| new_scope()).transpose()?;
             let mut cmd = limited_command("claude", memory_max.as_deref(), scope.as_deref());
             cmd.args(&config.claude_args);
             cmd.args([
@@ -1134,7 +1154,7 @@ fn run(looper: &Path, args: RunArgs) -> Result<()> {
 
             status.err(&format!("==> verify: {}", truncate(first_line(verify), 80)));
             let verify_started = Instant::now();
-            let (exit, output) = shell.run("verify", verify, &status)?;
+            let (exit, output) = shell.run("verify", verify, true, &status)?;
             if let Some(log) = &mut log {
                 let event = json!({
                     "type": "looper",
