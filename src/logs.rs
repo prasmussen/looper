@@ -125,8 +125,8 @@ impl TaskLog {
         self.find(|e| e["type"] == "looper" && e["event"] == "start")
     }
 
-    /// The exit of the last claude call; a task whose `verify` failed has
-    /// one more for each fix claude was asked for.
+    /// The exit of the last claude call; a task has one more for each fix a
+    /// failing `verify` asked for, and each time claude was killed and resumed.
     fn exit(&self) -> Option<&Value> {
         self.events
             .iter()
@@ -720,6 +720,14 @@ impl Renderer {
             Some("user") => self.tool_results(event),
             Some("result") => self.result(event),
             Some("looper") if event["event"] == "verify" => self.verify(event),
+            Some("looper") if event["event"] == "killed" => {
+                let s = self.style;
+                self.blank_line();
+                self.line(
+                    &s.yellow("⚠ claude was killed, probably out of memory; looper resumed it"),
+                );
+                self.line("");
+            }
             _ => {}
         }
     }

@@ -81,23 +81,30 @@ task. It moves the slow, final check of a task (the full test suite, say) out
 of Claude's hands, so it runs once per task instead of whenever Claude decides
 to, and can tell from `LOOPER_BASE` what the task changed (and skip itself when
 nothing worth checking did). If it fails, looper resumes the task's Claude
-session (each task gets a `--session-id` for this) with the end of its output,
+session (each task gets a `--session-id`) with the end of its output,
 asks for a fix, and runs it again, up to `verify_retries` times (default 2).
 The fix goes without the prefix, so a `/goal` prefix never makes the output
 the goal's condition, which Claude limits to 4000 characters.
 The task fails if `verify` never passes. Each run of it, with its output, is
-saved in the task's log.
+saved in the task's log. If `verify` is killed while `memory_max` is set, the
+prompt also says it most likely ran out of memory rather than found a bug.
 
 `memory_max` keeps a task that runs out of memory from taking anything else
 down with it, including the terminal or tmux pane looper runs in. Claude,
 `before_task` and `verify` each run in a systemd scope of their own, through
 `systemd-run --user --scope`, limited to that much memory and no swap. Past the
 limit, the kernel kills the largest process in the scope, and the rest keep
-running: Claude normally just sees a command fail, and can react to it. If
-Claude itself is killed, the task fails like any other. The value is what
+running: Claude normally just sees a command fail, and can react to it. The value is what
 systemd's `MemoryMax=` takes, like `24G` or `80%`. It's off by default. Where it
 can't be applied, for example on macOS or with an invalid value, looper warns
 and runs without a limit.
+
+If Claude itself is killed with SIGKILL, with or without `memory_max`, looper
+resumes its session, telling it that it most likely ran out of memory and to
+check the state of the project, up to two times per task. After that the task
+fails. SIGKILL doesn't prove it was out of memory: a `kill -9` is treated the
+same way. Tokens and cost of a killed call aren't counted, since Claude never
+reports them.
 
 `looper plan new` starts each plan with a copy of `.looper/config.toml`, which
 is created with the defaults the first time `.looper/` is made. Edit it to

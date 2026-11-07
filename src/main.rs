@@ -1,6 +1,7 @@
 use std::collections::HashSet;
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, ErrorKind, Write};
+use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::Instant;
@@ -65,6 +66,9 @@ claude_args = [
 # systemd only). Past it, the kernel kills their largest process rather than
 # something else on the machine. Where it can't be applied, such as on macOS,
 # looper warns and runs without a limit.
+#
+# A Claude killed with SIGKILL, for example for going over this limit, is
+# resumed up to two times per task and told that it was probably out of memory.
 # memory_max = "24G"
 
 # Text added before every task, but not before a fix after a failing verify.
@@ -370,6 +374,32 @@ fn default_verify_retries() -> u32 {
 /// How much of the end of a failing `verify`'s output Claude is sent.
 const VERIFY_TAIL_LINES: usize = 200;
 
+/// How many times per task a killed Claude is resumed.
+const KILLED_RETRIES: u32 = 2;
+
+/// Whether a command died from SIGKILL, directly or as a shell's child (137).
+/// That's what running out of memory looks like, though SIGKILL doesn't prove
+/// it: `kill -9` looks the same.
+fn was_killed(exit: ExitStatus) -> bool {
+    exit.signal() == Some(9) || exit.code() == Some(137)
+}
+
+/// The prompt that resumes a task's session after Claude was killed. Without
+/// the prefix, like `Config::fix_prompt`.
+fn killed_prompt(memory_max: Option<&str>) -> String {
+    let cause = match memory_max {
+        Some(max) => format!("for going over this task's memory limit of {max}"),
+        None => "by the out-of-memory killer".to_string(),
+    };
+    format!(
+        "You were killed with SIGKILL while working on this task, most likely {cause}. \
+         You were resumed, but what you had running may have been cut short, so don't \
+         trust the outcome of your last command. Check the state of the project, then \
+         finish the task as asked before. Avoid running out of memory again: run less \
+         at once, limit parallelism, or work on smaller parts."
+    )
+}
+
 impl Config {
     fn load(path: &Path) -> Result<Self> {
         let text = std::fs::read_to_string(path)
@@ -393,13 +423,24 @@ impl Config {
     /// what failed and the end of its output. It goes without the prefix:
     /// a `/goal` prefix would make the whole output the goal's condition,
     /// which Claude refuses past 4000 characters.
-    fn fix_prompt(&self, output: &str, exit: ExitStatus) -> String {
+    ///
+    /// A check killed under a memory limit most likely ran out of memory
+    /// rather than found a bug, so the prompt says so.
+    fn fix_prompt(&self, output: &str, exit: ExitStatus, memory_max: Option<&str>) -> String {
         let lines: Vec<&str> = output.trim_end().lines().collect();
         let tail = lines[lines.len().saturating_sub(VERIFY_TAIL_LINES)..].join("\n");
+        let memory_hint = match memory_max {
+            Some(max) if was_killed(exit) => format!(
+                "It was killed with SIGKILL and runs under a memory limit of {max}, so \
+                 it most likely ran out of memory rather than found a bug. Look at what \
+                 uses so much memory before changing anything else.\n\n"
+            ),
+            _ => String::new(),
+        };
         format!(
             "After you finished, looper ran the check for this task and it failed \
              ({exit}):\n\n```sh\n{}\n```\n\nThe end of its output:\n\n```\n{tail}\n```\n\n\
-             Find and fix the cause, commit the fix, and finish the task as asked \
+             {memory_hint}Find and fix the cause, commit the fix, and finish the task as asked \
              before. Looper runs the check again when you are done, so you don't \
              need to run all of it yourself; run what covers the failure.",
             self.verify.trim()
@@ -593,7 +634,7 @@ fn git_head(dir: &Path) -> Option<String> {
 }
 
 /// A random version 4 UUID, for the `--session-id` of a task's claude
-/// session, so `verify` can resume it.
+/// session, so it can be resumed after a failing `verify` or a kill.
 fn new_session_id() -> Result<String> {
     let mut b = [0u8; 16];
     File::open("/dev/urandom")
@@ -985,23 +1026,21 @@ fn run(looper: &Path, args: RunArgs) -> Result<()> {
             }
         }
 
-        // A session of our own choosing, so a failing `verify` can resume it.
+        // A session of our own choosing, so it can be resumed.
         let verify = config.verify.trim();
-        let session = if verify.is_empty() {
-            None
-        } else {
-            Some(new_session_id()?)
-        };
+        let session = new_session_id()?;
+        let mut resume = false;
         let mut prompt = prompt;
         let mut attempt = 0;
+        let mut kills = 0;
         let failed = loop {
             let mut cmd = limited_command("claude", memory_max.as_deref());
             cmd.args(&config.claude_args);
-            match (&session, attempt) {
-                (Some(id), 0) => cmd.args(["--session-id", id]),
-                (Some(id), _) => cmd.args(["--resume", id]),
-                (None, _) => &mut cmd,
-            };
+            cmd.args([
+                if resume { "--resume" } else { "--session-id" },
+                session.as_str(),
+            ]);
+            resume = true;
             // Run from the project folder, so paths like .looper/tasks/ in the
             // prompt point at the right place.
             if !project_dir(looper).as_os_str().is_empty() {
@@ -1014,6 +1053,19 @@ fn run(looper: &Path, args: RunArgs) -> Result<()> {
             if let Some(stats) = &stats {
                 totals.tokens += stats.tokens;
                 totals.cost += stats.cost;
+            }
+            if was_killed(exit) && kills < KILLED_RETRIES {
+                kills += 1;
+                status.err(&format!(
+                    "==> claude was killed on task {n} ({exit}), probably out of memory; \
+                     resuming it ({kills} of {KILLED_RETRIES})"
+                ));
+                if let Some(log) = &mut log {
+                    let event = json!({"type": "looper", "event": "killed", "attempt": kills});
+                    writeln!(log, "{event}")?;
+                }
+                prompt = killed_prompt(memory_max.as_deref());
+                continue;
             }
             if !exit.success() {
                 status.err(&format!(
@@ -1070,7 +1122,7 @@ fn run(looper: &Path, args: RunArgs) -> Result<()> {
                 "==> verify failed on task {n} ({exit}); asking claude to fix it ({attempt} of {})",
                 config.verify_retries
             ));
-            prompt = config.fix_prompt(&output, exit);
+            prompt = config.fix_prompt(&output, exit, memory_max.as_deref());
         };
         ran += 1;
 
@@ -1197,7 +1249,10 @@ fn main() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Config, limited_command, remaining};
+    use std::os::unix::process::ExitStatusExt;
+    use std::process::ExitStatus;
+
+    use super::{Config, killed_prompt, limited_command, remaining, was_killed};
 
     fn strings(tasks: &[&str]) -> Vec<String> {
         tasks.iter().map(|t| t.to_string()).collect()
@@ -1258,8 +1313,6 @@ mod tests {
 
     #[test]
     fn fix_prompt_goes_without_the_prefix() {
-        use std::os::unix::process::ExitStatusExt;
-        use std::process::ExitStatus;
         let config = Config {
             before_task: String::new(),
             prefix: "/goal".into(),
@@ -1271,9 +1324,46 @@ mod tests {
             tasks: Vec::new(),
         };
         let output = "x".repeat(5000) + "\ntest a_test ... FAILED\n";
-        let prompt = config.fix_prompt(&output, ExitStatus::from_raw(1 << 8));
+        let prompt = config.fix_prompt(&output, ExitStatus::from_raw(1 << 8), Some("24G"));
         assert!(prompt.starts_with("After you finished"), "{prompt}");
         assert!(prompt.contains("make test"));
         assert!(prompt.contains("test a_test ... FAILED"));
+        assert!(!prompt.contains("memory"), "{prompt}");
+    }
+
+    #[test]
+    fn fix_prompt_blames_memory_only_for_a_kill_under_a_limit() {
+        let config = Config {
+            before_task: String::new(),
+            prefix: String::new(),
+            suffix: String::new(),
+            verify: "make test".into(),
+            verify_retries: 2,
+            memory_max: "24G".into(),
+            claude_args: Vec::new(),
+            tasks: Vec::new(),
+        };
+        // Killed directly, and through a shell.
+        for raw in [9, 137 << 8] {
+            let killed = ExitStatus::from_raw(raw);
+            let prompt = config.fix_prompt("Killed\n", killed, Some("24G"));
+            assert!(prompt.contains("memory limit of 24G"), "{prompt}");
+            let prompt = config.fix_prompt("Killed\n", killed, None);
+            assert!(!prompt.contains("memory"), "{prompt}");
+        }
+    }
+
+    #[test]
+    fn was_killed_means_sigkill_only() {
+        assert!(was_killed(ExitStatus::from_raw(9)));
+        assert!(was_killed(ExitStatus::from_raw(137 << 8)));
+        assert!(!was_killed(ExitStatus::from_raw(15)));
+        assert!(!was_killed(ExitStatus::from_raw(1 << 8)));
+    }
+
+    #[test]
+    fn killed_prompt_names_the_limit_if_there_is_one() {
+        assert!(killed_prompt(Some("24G")).contains("memory limit of 24G"));
+        assert!(killed_prompt(None).contains("out-of-memory killer"));
     }
 }
