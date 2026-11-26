@@ -257,7 +257,7 @@ fn runs(log_dir: &Path) -> Result<Vec<PathBuf>> {
             (time, entry.path())
         })
         .collect();
-    runs.sort_by(|a, b| b.0.cmp(&a.0));
+    runs.sort_by_key(|run| std::cmp::Reverse(run.0));
     Ok(runs.into_iter().map(|(_, path)| path).collect())
 }
 
