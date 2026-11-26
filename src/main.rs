@@ -791,12 +791,14 @@ fn run_logged(
                     status.set_tokens(tokens);
                 }
                 if event["type"] == "result" {
-                    let tokens = logs::Tokens::from_usage(&event["usage"]);
+                    // A call can end more than one turn. Each result's usage
+                    // covers its own turn, while its cost is the session's
+                    // running total.
+                    let stats = stats.get_or_insert_with(TaskStats::default);
+                    stats.tokens += logs::Tokens::from_usage(&event["usage"]);
+                    stats.cost = event["total_cost_usd"].as_f64().unwrap_or_default();
+                    tokens = stats.tokens;
                     status.set_tokens(tokens);
-                    stats = Some(TaskStats {
-                        tokens,
-                        cost: event["total_cost_usd"].as_f64().unwrap_or_default(),
-                    });
                 }
                 status.out(renderer.event(&event));
             }
@@ -1098,6 +1100,7 @@ fn run(looper: &Path, args: RunArgs) -> Result<()> {
         let mut prompt = prompt;
         let mut attempt = 0;
         let mut kills = 0;
+        let mut task_cost = 0.0;
         let failed = loop {
             let scope = memory_max.as_ref().map(|_| new_scope()).transpose()?;
             let mut cmd = limited_command("claude", memory_max.as_deref(), scope.as_deref());
@@ -1118,7 +1121,9 @@ fn run(looper: &Path, args: RunArgs) -> Result<()> {
             };
             if let Some(stats) = &stats {
                 totals.tokens += stats.tokens;
-                totals.cost += stats.cost;
+                // The session's running total, which `--resume` carries on:
+                // the last call's cost is the whole task's.
+                task_cost = stats.cost;
             }
             if was_killed(exit) && kills < KILLED_RETRIES {
                 kills += 1;
@@ -1190,6 +1195,7 @@ fn run(looper: &Path, args: RunArgs) -> Result<()> {
             ));
             prompt = config.fix_prompt(&output, exit, memory_max.as_deref());
         };
+        totals.cost += task_cost;
         ran += 1;
 
         if failed {

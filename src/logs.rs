@@ -194,40 +194,37 @@ impl TaskLog {
         }
     }
 
-    /// The first `result` of each claude call in the task: one, or one more
-    /// for each fix a failing `verify` asked for. Calls end at looper's
-    /// `exit` events.
-    fn call_results(&self) -> Vec<&Value> {
-        let mut results = Vec::new();
-        let mut seen = false;
-        for event in &self.events {
-            if event["type"] == "result" && !seen {
-                results.push(event);
-                seen = true;
-            } else if event["type"] == "looper" && event["event"] == "exit" {
-                seen = false;
+    /// Every `result` of the task. A claude call can end more than one turn,
+    /// each with its own `result`, and a task has one more call for each fix
+    /// a failing `verify` asked for and each time claude was killed.
+    fn results(&self) -> impl Iterator<Item = &Value> {
+        self.events.iter().filter(|e| e["type"] == "result")
+    }
+
+    /// What the task cost: the last `total_cost_usd` of each session. It is
+    /// the session's running total, which `--resume` carries on, so adding
+    /// up the results would count the earlier ones again.
+    fn cost(&self) -> f64 {
+        let mut sessions: HashMap<&str, f64> = HashMap::new();
+        for r in self.results() {
+            if let Some(cost) = r["total_cost_usd"].as_f64() {
+                sessions.insert(r["session_id"].as_str().unwrap_or_default(), cost);
             }
         }
-        results
+        sessions.values().sum()
     }
 
-    fn cost(&self) -> f64 {
-        self.call_results()
-            .iter()
-            .filter_map(|r| r["total_cost_usd"].as_f64())
-            .sum()
-    }
-
+    /// Unlike the cost, a result's `duration_ms` and `usage` cover only the
+    /// time since the result before it, so they add up.
     fn duration_ms(&self) -> f64 {
-        self.call_results()
-            .iter()
+        self.results()
             .filter_map(|r| r["duration_ms"].as_f64())
             .sum()
     }
 
     fn tokens(&self) -> Tokens {
         let mut tokens = Tokens::default();
-        for r in self.call_results() {
+        for r in self.results() {
             tokens += Tokens::from_usage(&r["usage"]);
         }
         tokens
@@ -1317,6 +1314,32 @@ mod tests {
             failed,
         ];
         assert!(task_log(unfixed).status() == Status::Failed);
+    }
+
+    #[test]
+    fn a_resumed_session_costs_its_last_running_total() {
+        let result = |cost: f64, ms: u64, output: u64| {
+            json!({
+                "type": "result",
+                "session_id": "s",
+                "total_cost_usd": cost,
+                "duration_ms": ms,
+                "usage": {"output_tokens": output},
+            })
+        };
+        let exit = json!({"type": "looper", "event": "exit", "success": true});
+        let verify = json!({"type": "looper", "event": "verify", "success": false});
+        let log = task_log(vec![
+            result(12.0, 1000, 100),
+            result(13.0, 200, 10),
+            exit.clone(),
+            verify,
+            result(14.5, 300, 20),
+            exit,
+        ]);
+        assert_eq!(log.cost(), 14.5);
+        assert_eq!(log.duration_ms(), 1500.0);
+        assert_eq!(log.tokens().output, 130);
     }
 
     #[test]
